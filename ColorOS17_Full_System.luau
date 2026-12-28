@@ -10,7 +10,7 @@
 -- 5. Opening, closing, recent apps and swipes
 --=====================================================================
 
-local BUILD = "28 December, no. 27" -- also in Settings > About device > Version
+local BUILD = "28 December, no. 28" -- also in Settings > About device > Version
 
 local Environment = getgenv and getgenv() or _G
 
@@ -16045,11 +16045,9 @@ function Browser.Play(page, IsSeen)
 	local function Point(input)
 		return Vector2.new(input.Position.X, input.Position.Y)
 	end
-	local inside -- the press that Paper heard: UserInputService tells about the same one
 	Keep(page.Paper.InputBegan:Connect(function(input)
 		local button = BUTTONS[input.UserInputType.Name]
 		if button and page.Id then
-			inside = input
 			Take(true)
 			last, moving, held[button] = Point(input), nil, true
 			Mouse("mousePressed", button, last)
@@ -16057,12 +16055,11 @@ function Browser.Play(page, IsSeen)
 	end))
 	Keep(UserInputService.InputBegan:Connect(function(input)
 		if has and BUTTONS[input.UserInputType.Name] then
-			task.defer(function()
-				local point, corner, size = Point(input), page.Paper.AbsolutePosition, page.Paper.AbsoluteSize
-				if input ~= inside and (point.X < corner.X or point.Y < corner.Y or point.X > corner.X + size.X or point.Y > corner.Y + size.Y) then
-					Take(false)
-				end
-			end)
+			-- by its place: Roblox uses the same input object for every click
+			local point, corner, size = Point(input), page.Paper.AbsolutePosition, page.Paper.AbsoluteSize
+			if point.X < corner.X or point.Y < corner.Y or point.X > corner.X + size.X or point.Y > corner.Y + size.Y then
+				Take(false)
+			end
 		end
 	end))
 	Keep(UserInputService.InputChanged:Connect(function(input)
@@ -17671,7 +17668,7 @@ do
 				return
 			end
 			local place = string.match(tab.Url or "", "^https://www%.roblox%.com(/[^?#]*)")
-			if not tab.Loading and place and (place == "/" or string.find(string.lower(place), "^/login") or string.find(string.lower(place), "^/createaccount")) then
+			if place and (place == "/" or string.find(string.lower(place), "^/login") or string.find(string.lower(place), "^/createaccount")) then
 				signedOut = true
 				task.defer(function() -- Chrome ends, so the window where you sign in can use its folder
 					End()
