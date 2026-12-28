@@ -1,0 +1,13 @@
+# Everything stays on the PC, except what is named here.
+/*
+!/.gitignore
+!/README.md
+!/ColorOS17_Full_System.luau
+!/web-helper/
+/web-helper/*
+!/web-helper/WebHelper.cs
+!/web-helper/StartWebHelper.cmd
+!/web-helper/RobloxSignIn.cmd
+
+# NEVER upload web-helper/profile and web-helper/profile-chrome: they hold your sign-ins.
+# mobile, assets_v6 and tests hold pictures and fonts that belong to OPPO and Google.
