@@ -10,7 +10,7 @@
 -- 5. Opening, closing, recent apps and swipes
 --=====================================================================
 
-local BUILD = "28 December, no. 28" -- also in Settings > About device > Version
+local BUILD = "28 December, no. 29" -- also in Settings > About device > Version
 
 local Environment = getgenv and getgenv() or _G
 
@@ -142,6 +142,7 @@ local Motion = {
 	WebLiveSlow = 120, -- a page on which nothing changes is asked less and less often, at last this many seconds apart
 	WebSharp = 1.6, -- pixels of a real website for each pixel of the phone on your screen: more = crisper letters, less = less work
 	WebLoudness = 2, -- how much quieter websites get when you turn the volume down: at half volume 0.5 ^ 2 = a quarter as loud
+	PhotoWait = 8, -- longest wait in seconds for a photo from the web helper
 	WebHelperWait = 5, -- seconds between two looks whether the web helper on the PC is there, while Chrome is open
 	WebPatience = 25, -- seconds until a site that doesn't answer is given up
 	WebAtOnce = 6, -- downloads at the same time
@@ -7686,7 +7687,7 @@ function Gallery.Take(cut, viewfinder, onDone)
 	cut = cut or {
 		X = corner.X, Y = corner.Y, Width = size.X, Height = size.Y, FullWidth = screen.X, FullHeight = screen.Y,
 	}
-	local hidden, finished = false, false
+	local hidden, finished, at = false, false, 0
 
 	local function Finish(photo, problem)
 		if finished then
@@ -7701,13 +7702,15 @@ function Gallery.Take(cut, viewfinder, onDone)
 			Chassis2D.ShowGui()
 		end
 		if photo then
-			photo.Cut = cut
+			photo.Cut, photo.At = cut, at
 			table.insert(Gallery.List, 1, photo)
 			GalleryChanged()
-			-- Where the game lets scripts read it, every photo becomes a file by itself
+			-- With the web helper, and where the game lets scripts read it, every photo becomes a file by itself
 			photo.Saving = true
 			task.spawn(function()
-				Gallery.Quiet = Gallery.Quiet or not Gallery.WriteFile(photo)
+				if not Gallery.FromPC(photo) then
+					Gallery.Quiet = Gallery.Quiet or not Gallery.WriteFile(photo)
+				end
 				photo.Saving = false
 				Gallery.Mark()
 			end)
@@ -7722,6 +7725,7 @@ function Gallery.Take(cut, viewfinder, onDone)
 		-- let the game draw the view for the photo first
 		RunService.RenderStepped:Wait()
 		RunService.RenderStepped:Wait()
+		at = DateTime.now().UnixTimestampMillis
 		-- The new way leaves every menu out of the picture by itself
 		local ok = pcall(function()
 			CaptureService:TakeScreenshotCaptureAsync(function(result, capture)
@@ -7742,7 +7746,8 @@ function Gallery.Take(cut, viewfinder, onDone)
 		Chassis2D.ShowGui(false)
 		RunService.RenderStepped:Wait()
 		RunService.RenderStepped:Wait()
-		local worked = pcall(function()
+		at = DateTime.now().UnixTimestampMillis
+		local worked = Gallery.Ask(5, function()
 			CaptureService:CaptureScreenshot(function(id)
 				Finish({ Image = id, Capture = id })
 			end)
@@ -7751,6 +7756,21 @@ function Gallery.Take(cut, viewfinder, onDone)
 			Finish(nil, "Photos do not work in this game")
 		end
 	end)
+end
+
+-- Asks Roblox something in a thread of its own. Some executors block these functions, and then the thread that calls one never goes on.
+-- Returns whether it worked, and the answer.
+function Gallery.Ask(seconds, work)
+	local done, ok, answer = false, false, nil
+	local thread = task.spawn(function()
+		ok, answer = pcall(work)
+		done = true
+	end)
+	local stop = os.clock() + seconds
+	while not done and Running and coroutine.status(thread) ~= "dead" and os.clock() < stop do
+		task.wait(0.1)
+	end
+	return ok, answer
 end
 
 function Gallery.NewFile()
@@ -7820,7 +7840,7 @@ end
 -- Hands the real picture to the share list of the phone or computer, where you can save it. Returns whether you took it.
 local function Share(photo)
 	local answer
-	local asked = pcall(function()
+	local asked = Gallery.Ask(5, function()
 		local content = type(photo.Capture) == "string" and Content.fromUri(photo.Capture) or Content.fromObject(photo.Capture)
 		CaptureService:PromptShareCapture(content, "", function() answer = true end, function() answer = false end)
 	end)
@@ -7831,7 +7851,7 @@ local function Share(photo)
 	return answer == true, asked
 end
 
--- The save button. A file in the workspace folder if the game allows that. Some only do for pictures that are in Roblox's own
+-- The save button. A file in the workspace folder if the web helper is there or the game allows that. Some only do for pictures that are in Roblox's own
 -- Captures (Roblox asks you itself), so that is tried once in every game. Otherwise the share list.
 function Gallery.Save(photo)
 	if photo.Saving or photo.File then
@@ -7841,10 +7861,10 @@ function Gallery.Save(photo)
 	Gallery.Mark()
 	task.spawn(function()
 		local savedId
-		local written = Gallery.WriteFile(photo)
+		local written = Gallery.FromPC(photo) or Gallery.WriteFile(photo)
 		local refused, place = State:Get("Session.NoPhotoFiles"), tostring(game.PlaceId)
 		if not written and not photo.Saved and not refused[place] then
-			pcall(function()
+			Gallery.Ask(30, function()
 				CaptureService:PromptCaptureGalleryPermissionAsync(Enum.CaptureGalleryPermission.ReadAndUpload)
 			end)
 			local link
@@ -7854,7 +7874,7 @@ function Gallery.Save(photo)
 				end)
 			end)
 			local answer
-			local asked = pcall(function()
+			local asked = Gallery.Ask(5, function()
 				CaptureService:PromptSaveCapturesToGallery({ photo.Capture }, function(results)
 					answer = results[photo.Capture] == true
 				end)
@@ -7892,7 +7912,7 @@ function Gallery.Save(photo)
 		if written then
 			Toast("Saved in ColorOS17/DCIM/Photos")
 		elseif not asked then
-			Toast(photo.Saved and "Saved in Roblox Captures only. This game does not let the phone save files" or "This game does not let the phone save photos")
+			Toast(photo.Saved and "Saved in Roblox Captures only. This game does not let the phone save files" or "Roblox does not let the phone save photos. On a PC, start the web helper")
 		end
 		Gallery.Mark()
 	end)
@@ -7901,7 +7921,7 @@ end
 -- Shows photos that were saved in Roblox's Captures in this game before
 function Gallery.LoadSaved()
 	task.spawn(function()
-		local ok, allowed = pcall(function()
+		local ok, allowed = Gallery.Ask(60, function()
 			return CaptureService:PromptCaptureGalleryPermissionAsync(Enum.CaptureGalleryPermission.ReadAndUpload)
 		end)
 		if not Running then return end
@@ -7909,8 +7929,11 @@ function Gallery.LoadSaved()
 			Toast(ok and "Not allowed" or "Roblox did not open its Captures")
 			return
 		end
-		local read, result, pages = pcall(function()
-			return CaptureService:ReadCapturesFromGalleryAsync({ Enum.CaptureType.Screenshot })
+		local pages
+		local read, result = Gallery.Ask(30, function()
+			local answer, list = CaptureService:ReadCapturesFromGalleryAsync({ Enum.CaptureType.Screenshot })
+			pages = list
+			return answer
 		end)
 		if not Running then return end
 		if not read or result ~= Enum.ReadCapturesFromGalleryResult.Success then
@@ -15882,6 +15905,7 @@ local Helper = {
 	Address = "ws://localhost:17317/", Version = 1,
 	Pages = {}, -- number -> page, see MakeRealPage
 	Number = 0, Next = 0,
+	Shot = 0, Shots = {}, -- number -> the photo as a file, false if there is none, see Gallery.FromPC
 	Ready = false, -- it answers, and the executor can show its pictures
 }
 Browser.Helper = Helper
@@ -15890,8 +15914,8 @@ local AssetService = game:GetService("AssetService")
 function Browser.IsReal(tab) -- is this tab shown by the helper?
 	return Helper.Ready and State:Get("Chrome.Real") and not tab.Reading and not tab.Plain
 end
-function Helper.IsWanted() -- is an app open that shows websites?
-	return table.find({ "Chrome", "TikTok", "Roblox" }, ApplicationsManager.Current) ~= nil
+function Helper.IsWanted() -- is an app open that shows websites or saves photos?
+	return table.find({ "Chrome", "TikTok", "Roblox", "Camera", "Photos" }, ApplicationsManager.Current) ~= nil
 end
 function Helper.Send(message)
 	if Helper.Socket then
@@ -15912,19 +15936,51 @@ function Helper.Hear(text)
 			Helper.Send({ t = "got", tab = page.Id })
 		end
 		return
+	elseif string.byte(text, 1) == 70 and string.byte(text, 2) == 0 then -- "F": a photo as a PNG file
+		Helper.Shots[string.unpack("<I2", text, 3)] = string.sub(text, 5)
+		return
 	end
 	local message = HttpService:JSONDecode(text)
 	if message.t == "hello" and not Helper.Ready then
 		local can, picture = pcall(function() return AssetService:CreateEditableImage({ Size = Vector2.new(8, 8) }) end)
 		Helper.Ready = can and picture ~= nil and message.version == Helper.Version
 		Helper.Games = message.games == true -- an older helper can't run games
+		Helper.Photos = message.photos == true -- or save photos
 		Helper.SetVolume()
 		if Helper.Ready and ApplicationsManager.Current == "Chrome" and Browser.Page then
 			Toast("Web helper connected. Reload to see the real page")
 		end
+	elseif message.t == "photo" then
+		Helper.Shots[message.id] = false
 	elseif message.tab and Helper.Pages[message.tab] then
 		Helper.Pages[message.tab].Hear(message)
 	end
+end
+
+-- PHOTOS. Roblox doesn't let scripts read a photo, but it puts every one in a folder of its own on the PC. The helper finds it there by
+-- its time, cuts it to what the viewfinder showed and sends it. Returns true when it is a file in the photo folder.
+function Gallery.FromPC(photo)
+	local cut = photo.Cut
+	if not (Helper.Socket and Helper.Photos and cut and photo.At) then
+		return false
+	end
+	Helper.Shot = Helper.Shot % 60000 + 1
+	local id, socket, stop = Helper.Shot, Helper.Socket, os.clock() + Motion.PhotoWait
+	Helper.Shots[id] = nil
+	Helper.Send({
+		t = "photo", id = id, at = photo.At,
+		x = cut.X / cut.FullWidth, y = cut.Y / cut.FullHeight, w = cut.Width / cut.FullWidth, h = cut.Height / cut.FullHeight,
+	})
+	while Helper.Shots[id] == nil and Running and Helper.Socket == socket and os.clock() < stop do
+		task.wait()
+	end
+	local data = Helper.Shots[id]
+	Helper.Shots[id] = nil
+	return data and pcall(function()
+		local path = Gallery.NewFile()
+		writefile(path, data)
+		photo.File = path
+	end) or false
 end
 function Helper.Connect()
 	Helper.Next = os.clock() + Motion.WebHelperWait

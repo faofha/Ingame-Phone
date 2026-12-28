@@ -414,7 +414,8 @@ class Phone
         int id = (int)Json.Number(message, "tab", -1);
         Page page;
         pages.TryGetValue(id, out page);
-        if (what == "hello") await Line.Send(new Map { { "t", "hello" }, { "version", Program.Version }, { "games", true } });
+        if (what == "hello") await Line.Send(new Map { { "t", "hello" }, { "version", Program.Version }, { "games", true }, { "photos", true } });
+        else if (what == "photo") { Task ignore = Task.Run(delegate { return Photo(message); }); }
         else if (what == "clear")
         {
             foreach (Page one in new List<Page>(pages.Values)) one.End();
@@ -449,6 +450,63 @@ class Phone
             foreach (Page one in pages.Values) one.Loud();
         }
         else if (page != null) page.Do(what, message);
+    }
+
+    // PHOTOS. Roblox puts every picture it takes in a folder on this PC, but doesn't let scripts read it. The phone says when it took one,
+    // and gets the part that its viewfinder showed. Only pictures of the last hour, and only from this folder.
+    static readonly string Shots = Path.Combine(Environment.GetEnvironmentVariable("LocalAppData") ?? "", @"Roblox\tmp-capture-storage");
+    async Task Photo(Map message)
+    {
+        int id = (int)Json.Number(message, "id", 0) & 0xFFFF;
+        try
+        {
+            byte[] png = await Cut(message);
+            byte[] all = new byte[png.Length + 4]; // "F", 0, number, the file
+            all[0] = 70; all[2] = (byte)id; all[3] = (byte)(id >> 8);
+            Buffer.BlockCopy(png, 0, all, 4, png.Length);
+            await Line.Send(all, all.Length, WebSocketMessageType.Binary);
+        }
+        catch (Exception e)
+        {
+            Log.Write(e);
+            Task ignore = Line.Send(new Map { { "t", "photo" }, { "id", id }, { "error", Log.Reason(e) } });
+        }
+    }
+    static async Task<byte[]> Cut(Map message)
+    {
+        double at = Json.Number(message, "at", 0), now = (DateTime.UtcNow - new DateTime(1970, 1, 1)).TotalMilliseconds;
+        if (!(at > now - 3600000 && at < now + 5000)) throw new Exception("The photo is too old to save.");
+        DateTime from = new DateTime(1970, 1, 1).AddMilliseconds(at - 100), to = from.AddSeconds(10);
+        for (int wait = 0; wait < 50; wait++, await Task.Delay(100)) // Roblox may still be writing it
+        {
+            FileInfo best = null;
+            if (Directory.Exists(Shots))
+                foreach (FileInfo file in new DirectoryInfo(Shots).GetFiles("wob-*"))
+                    if (file.CreationTimeUtc >= from && file.CreationTimeUtc <= to && (best == null || file.CreationTimeUtc < best.CreationTimeUtc)) best = file;
+            if (best == null) continue;
+            try
+            {
+                using (FileStream stream = new FileStream(best.FullName, FileMode.Open, FileAccess.Read, FileShare.Read))
+                using (Bitmap whole = new Bitmap(stream))
+                {
+                    int x = Part(message, "x", 0, whole.Width - 1, whole.Width), y = Part(message, "y", 0, whole.Height - 1, whole.Height);
+                    int w = Part(message, "w", 1, whole.Width - x, whole.Width), h = Part(message, "h", 1, whole.Height - y, whole.Height);
+                    using (Bitmap cut = whole.Clone(new Rectangle(x, y, w, h), PixelFormat.Format24bppRgb))
+                    using (MemoryStream png = new MemoryStream())
+                    {
+                        cut.Save(png, ImageFormat.Png);
+                        return png.ToArray();
+                    }
+                }
+            }
+            catch (IOException) { }
+            catch (ArgumentException) { } // not finished yet
+        }
+        throw new Exception("Roblox's picture was not found on this PC.");
+    }
+    static int Part(Map message, string name, int least, int most, int all)
+    {
+        return (int)Math.Max(least, Math.Min(most, Math.Round(Json.Number(message, name, 0) * all)));
     }
 
     async Task ForgetSecret()
