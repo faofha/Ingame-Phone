@@ -219,13 +219,19 @@ class Edge
         string profile = Path.Combine(folder, isChrome ? "profile-chrome" : "profile"), note = Path.Combine(profile, "DevToolsActivePort");
         Directory.CreateDirectory(profile);
         File.Delete(note);
-        Process edge = Process.Start(new ProcessStartInfo(Find(), string.Join(" ", new[] {
+        string with = string.Join(" ", new[] {
             "--headless=new", "--remote-debugging-port=0", "--user-data-dir=\"" + profile + "\"", "--no-first-run", "--no-default-browser-check",
             "--disable-extensions", "--disable-sync", "--hide-scrollbars", "about:blank",
             "--force-device-scale-factor=1.5", // without it pictures are never sharper than 1:1
-        })) { UseShellExecute = false, RedirectStandardError = true });
-        edge.ErrorDataReceived += delegate { }; // its own notes are thrown away
-        edge.BeginErrorReadLine();
+        });
+        Process edge;
+        if (isChrome) edge = Backstage.Start(Find(), with);
+        else
+        {
+            edge = Process.Start(new ProcessStartInfo(Find(), with) { UseShellExecute = false, RedirectStandardError = true });
+            edge.ErrorDataReceived += delegate { }; // its own notes are thrown away
+            edge.BeginErrorReadLine();
+        }
         Leash.Tie(edge);
         for (int wait = 0; !File.Exists(note); wait++)
         {
@@ -320,6 +326,39 @@ class Edge
 
     public void Add(string session, Page page) { pages[session] = page; }
     public void Remove(string session) { Page gone; if (session != null) pages.TryRemove(session, out gone); }
+}
+
+// A desktop of Windows that nobody sees. When a game locks its mouse, for example while you turn the camera, Chrome puts the real cursor
+// in the middle of its hidden window. Windows only allows that to programs on the desktop you look at, so the Chrome for games starts here.
+static class Backstage
+{
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern IntPtr CreateDesktop(string name, IntPtr device, IntPtr mode, int flags, uint access, IntPtr security);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern bool CreateProcess(string file, StringBuilder command, IntPtr a, IntPtr b, bool inherit, uint flags, IntPtr environment, string folder, ref Startup startup, out Started started);
+    [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr handle);
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    struct Startup
+    {
+        public int Size; public string Reserved, Desktop, Title; public int X, Y, W, H, CharsX, CharsY, Fill, Flags; public short Show, More;
+        public IntPtr Reserved2, In, Out, Error;
+    }
+    [StructLayout(LayoutKind.Sequential)] struct Started { public IntPtr Process, Thread; public int ProcessId, ThreadId; }
+    static IntPtr desktop; // it exists as long as this is open
+    public static Process Start(string file, string with)
+    {
+        const string Name = "ColorOS17Games";
+        if (desktop == IntPtr.Zero) desktop = CreateDesktop(Name, IntPtr.Zero, IntPtr.Zero, 0, 0x10000000, IntPtr.Zero);
+        if (desktop == IntPtr.Zero) throw new System.ComponentModel.Win32Exception();
+        Startup startup = new Startup { Desktop = Name };
+        startup.Size = Marshal.SizeOf(typeof(Startup));
+        Started started;
+        if (!CreateProcess(file, new StringBuilder("\"" + file + "\" " + with), IntPtr.Zero, IntPtr.Zero, false, 0x08000000, IntPtr.Zero, null, ref startup, out started)) throw new System.ComponentModel.Win32Exception();
+        Process process = Process.GetProcessById(started.ProcessId);
+        IntPtr keep = process.Handle; // so HasExited still knows it later
+        CloseHandle(started.Thread);
+        CloseHandle(started.Process);
+        return process;
+    }
 }
 
 // Windows ends Edge when the helper ends, however that happens
