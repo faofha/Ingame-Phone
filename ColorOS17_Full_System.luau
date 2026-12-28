@@ -10,7 +10,7 @@
 -- 5. Opening, closing, recent apps and swipes
 --=====================================================================
 
-local BUILD = "28 December, no. 29" -- also in Settings > About device > Version
+local BUILD = "28 December, no. 30" -- also in Settings > About device > Version
 
 local Environment = getgenv and getgenv() or _G
 
@@ -143,6 +143,7 @@ local Motion = {
 	WebSharp = 1.6, -- pixels of a real website for each pixel of the phone on your screen: more = crisper letters, less = less work
 	WebLoudness = 2, -- how much quieter websites get when you turn the volume down: at half volume 0.5 ^ 2 = a quarter as loud
 	PhotoWait = 8, -- longest wait in seconds for a photo from the web helper
+	VideoWait = 90, -- and for a video, which has to be cut first
 	WebHelperWait = 5, -- seconds between two looks whether the web helper on the PC is there, while Chrome is open
 	WebPatience = 25, -- seconds until a site that doesn't answer is given up
 	WebAtOnce = 6, -- downloads at the same time
@@ -176,6 +177,7 @@ local Motion = {
 	ShotLongest = 0.6, -- most seconds the picture stays black for a photo
 	SharpPhotos = true, -- true = the view narrows for a moment, so photos use the whole screen and are sharper
 	Blink = { Frequency = 4.0, Damping = 1, Precision = 0.004 }, -- the shutter opening again after a photo
+	Record = { Frequency = 4.0, Damping = 0.85, Precision = 0.004 }, -- the red dot of the shutter turning into a stop button
 	Flip = { Frequency = 2.6, Damping = 0.8, Precision = 0.1 }, -- the arrows on the button for the other camera
 	Photo = { Frequency = 2.6, Damping = 0.86 }, -- photo growing out of the gallery
 	PhotoZoom = { Frequency = 3.0, Damping = 1, Precision = 0.1 }, -- zooming and moving inside an open photo
@@ -874,7 +876,7 @@ local State = {
 		Power = { IsPoweredOn = false, ScreenAwake = false, IsBooting = false, BatteryLevel = 100 },
 		Audio = { MediaVolume = 0.85, RingVolume = 0.7, NoticeVolume = 0.7, AlarmVolume = 0.8, SoundMode = 1 },
 		Display = { Brightness = 0.85, FullBoot = false, AnimationSpeed = 1, StackedRecents = true, RealBlur = true },
-		Session = { PhoneScale = 1, PhoneX = 0, PhoneY = 0, Route = "Boot", RaiseKey = "P", NoPhotoFiles = {}, PhoneButton = UserInputService.TouchEnabled == true },
+		Session = { PhoneScale = 1, PhoneX = 0, PhoneY = 0, Route = "Boot", RaiseKey = "P", NoPhotoFiles = {}, VideoLengths = {}, PhoneButton = UserInputService.TouchEnabled == true },
 		System = { WiFi = true, Bluetooth = true, Flashlight = false, FlashLevel = 0.5 },
 		QuickSettings = { Toggles = {}, Tiles = {}, QuietUntil = 0 }, -- QuietUntil: when Do Not Disturb ends by itself, 0 = never
 		Clock = { Alarms = { { Hour = 7, Minute = 30, On = false, Repeat = 1 } }, Cities = { "London", "Tokyo" } }, -- Repeat: 1 once, 2 daily, 3 Monday to Friday
@@ -1948,6 +1950,10 @@ do
 		local from, start, lastTap = MoveSpring.Value, Vector2.new(0, 0), -1
 		Drag(ScalePill, {
 			Begin = function(point)
+				if Chassis2D.Locked then
+					Chassis2D.Locked()
+					return false
+				end
 				from, start = MoveSpring:Catch(), point
 				MoveSpring.InHand = true
 			end,
@@ -1973,7 +1979,12 @@ do
 		Name = "ScaleLabel", Size = UDim2.new(1, -64, 1, -6), Position = UDim2.new(0, 32, 0, 6),
 		BackgroundTransparency = 1, TextColor3 = RGB(200, 200, 200), TextSize = 11, Weight = "Bold",
 	})
+	-- Chassis2D.Locked: set while the camera records a video, tells why the phone can't be moved or resized
 	function Chassis2D.ChangeSize(step)
+		if Chassis2D.Locked then
+			Chassis2D.Locked()
+			return
+		end
 		State:Set("Session.PhoneScale", math.clamp(State:Get("Session.PhoneScale") + step, 0.60, 1.40))
 	end
 	State:Bind("Session.PhoneScale", function(scale)
@@ -7587,13 +7598,13 @@ local function Beep(speed)
 end
 
 --=====================================================================
--- GALLERY: your photos. Three places they come from:
+-- GALLERY: your photos and videos. Three places they come from:
 --   photos taken now       kept by Roblox until you leave the game, unless they are saved
 --   Roblox's Captures      photos you saved there, shown again after you allow it
---   ColorOS17/DCIM/Photos  the photos you saved, and any .png or .jpg you put in this folder
+--   ColorOS17/DCIM/Photos  what you saved, and any .png, .jpg or .mp4 you put in this folder
 --=====================================================================
 
-local Gallery = { List = {}, Views = {}, Marks = {}, Busy = false } -- List: newest first. Marks: told when a photo was saved.
+local Gallery = { List = {}, Views = {}, Marks = {}, Busy = false } -- List: newest first. Marks: told when a photo was saved. Film: the video being recorded.
 ApplicationsManager.Gallery = Gallery
 
 local function GalleryChanged()
@@ -7602,9 +7613,16 @@ local function GalleryChanged()
 	end
 end
 
+function Gallery.PosterOf(path) -- Roblox can't show a video file, so a small picture of every saved one is kept
+	return "ColorOS17/Cache/" .. string.gsub(string.match(path, "[^/]*$"), "%.%w+$", "") .. ".jpg"
+end
+
 pcall(function()
 	local paths = listfiles("ColorOS17/DCIM/Photos") or {}
-	table.sort(paths, function(a, b) return a > b end) -- the name has the date in it: newest first
+	local function When(path) -- the name has the date in it
+		return string.match(path, "_(%d+_%d+[^/\\]*)$") or string.match(path, "[^/\\]*$")
+	end
+	table.sort(paths, function(a, b) return When(a) > When(b) end) -- newest first
 	for _, path in ipairs(paths) do
 		path = string.gsub(path, "\\", "/")
 		local ending = string.lower(string.match(path, "%.(%w+)$") or "")
@@ -7613,6 +7631,11 @@ pcall(function()
 			if ok and id then
 				table.insert(Gallery.List, { Image = id, File = path })
 			end
+		elseif ending == "mp4" then
+			local film = { Video = true, File = path, Poster = Gallery.PosterOf(path), Length = State:Get("Session.VideoLengths")[path] }
+			local ok, id = pcall(function() return isfile(film.Poster) and getcustomasset(film.Poster) end)
+			film.Image, film.Poster = ok and id or "", ok and id and film.Poster or nil
+			table.insert(Gallery.List, film)
 		end
 	end
 end)
@@ -7621,9 +7644,11 @@ end)
 function Gallery.Shape(photo, read)
 	if photo.Cut then
 		return photo.Cut.Width / photo.Cut.Height
+	elseif not photo.Shape and photo.Video and not photo.Poster then
+		photo.Shape = SCREEN_W / 450 -- like the viewfinder
 	elseif not photo.Shape and photo.File then
 		pcall(function()
-			local data = (read or readfile)(photo.File)
+			local data = (read or readfile)(photo.Poster or photo.File)
 			if string.sub(data, 2, 4) == "PNG" then
 				photo.Shape = string.unpack(">I4", data, 17) / string.unpack(">I4", data, 21)
 				return
@@ -7643,20 +7668,26 @@ function Gallery.Shape(photo, read)
 	return photo.Shape or screen.X / screen.Y
 end
 
--- Draws a photo so that it covers a box of width x height phone pixels. Returns a function that fits it to a new size.
+-- Draws a photo or the first picture of a video so that it covers a box of width x height phone pixels.
+-- Returns a function that fits it to a new size, and the object that shows it.
 function Gallery.Draw(parent, photo, width, height)
-	local image = New("ImageLabel", nil, {
+	local film = photo.Video and photo.Content ~= nil
+	local image = New(film and "VideoFrame" or "ImageLabel", nil, {
 		Name = "Photo", BackgroundTransparency = 1, Size = UDim2.new(1, 0, 1, 0), ZIndex = parent.ZIndex + 1,
-		ScaleType = photo.Cut and Enum.ScaleType.Stretch or Enum.ScaleType.Crop,
 	})
-	if photo.Content then
-		image.ImageContent = photo.Content
+	if film then
+		image.VideoContent = photo.Content
 	else
-		image.Image = photo.Image
+		image.ScaleType = photo.Cut and Enum.ScaleType.Stretch or Enum.ScaleType.Crop
+		if photo.Content then
+			image.ImageContent = photo.Content
+		else
+			image.Image = photo.Image
+		end
 	end
 	if not photo.Cut then
 		image.Parent = parent
-		return function() end
+		return function() end, image
 	end
 	-- Roblox photographs the whole window. Only the part that was in the viewfinder is shown.
 	local cut = photo.Cut
@@ -7672,7 +7703,13 @@ function Gallery.Draw(parent, photo, width, height)
 		frame.Size = UDim2.new(0, cut.Width * scale, 0, cut.Height * scale)
 	end
 	Fit(width, height)
-	return Fit
+	return Fit, image
+end
+
+-- Where the viewfinder is on the whole screen, which is what Roblox photographs and records
+function Gallery.CutOf(viewfinder)
+	local corner, size, screen = viewfinder.AbsolutePosition + GuiService:GetGuiInset(), viewfinder.AbsoluteSize, workspace.CurrentCamera.ViewportSize
+	return { X = corner.X, Y = corner.Y, Width = size.X, Height = size.Y, FullWidth = screen.X, FullHeight = screen.Y }
 end
 
 -- Takes a picture. cut = the part of the screen to keep, or nil for what is inside viewfinder
@@ -7681,12 +7718,7 @@ function Gallery.Take(cut, viewfinder, onDone)
 		return
 	end
 	Gallery.Busy = true
-	local top = GuiService:GetGuiInset()
-	local screen = workspace.CurrentCamera.ViewportSize
-	local corner, size = viewfinder.AbsolutePosition + top, viewfinder.AbsoluteSize
-	cut = cut or {
-		X = corner.X, Y = corner.Y, Width = size.X, Height = size.Y, FullWidth = screen.X, FullHeight = screen.Y,
-	}
+	cut = cut or Gallery.CutOf(viewfinder)
 	local hidden, finished, at = false, false, 0
 
 	local function Finish(photo, problem)
@@ -7758,6 +7790,79 @@ function Gallery.Take(cut, viewfinder, onDone)
 	end)
 end
 
+-- Records a video of what is inside viewfinder. Roblox records the whole screen without the menus, at most 30 seconds. The phone shows the
+-- part of it that the viewfinder showed, and the web helper cuts the file. onDone gets the video, or nil.
+-- Roblox throws a recording away once nobody holds its capture, so the video keeps it.
+function Gallery.Record(viewfinder, onDone)
+	if Gallery.Film or Gallery.Busy then
+		return
+	end
+	local film = { Video = true, At = DateTime.now().UnixTimestampMillis, Cut = Gallery.CutOf(viewfinder) }
+	Gallery.Film = film
+	function film.Finish(problem)
+		if Gallery.Film ~= film then
+			return
+		end
+		Gallery.Film = nil
+		if not Running then
+			return
+		end
+		if problem then
+			Toast(problem)
+		end
+		if film.Content then
+			table.insert(Gallery.List, 1, film)
+			GalleryChanged()
+			film.Saving = true
+			task.spawn(function()
+				Gallery.FromPC(film)
+				film.Saving = false
+				Gallery.Mark()
+			end)
+		end
+		onDone(film.Content and film or nil)
+	end
+	task.spawn(function()
+		local answer
+		local asked = Gallery.Ask(5, function()
+			answer = CaptureService:StartVideoCaptureAsync(function(result, capture)
+				if capture and Gallery.Film == film then
+					film.Content, film.Capture, film.Length = Content.fromObject(capture), capture, capture.TimeLength
+				end
+				film.Finish(result == Enum.VideoCaptureResult.TimeLimitReached and "Roblox records at most 30 seconds"
+					or result == Enum.VideoCaptureResult.ScreenSizeChanged and "The window changed its size, so the video ended"
+					or not capture and "Roblox did not give a video" or nil)
+			end, { UICaptureMode = Enum.UICaptureMode.None })
+			if answer == Enum.VideoCaptureStartedResult.Success and Gallery.Film ~= film then -- it started too late, nobody waits for it
+				CaptureService:StopVideoCapture()
+			end
+		end)
+		if not asked or answer ~= Enum.VideoCaptureStartedResult.Success then
+			film.Finish(answer == Enum.VideoCaptureStartedResult.CapturingAlready and "Something else is recording already"
+				or answer == Enum.VideoCaptureStartedResult.NoDeviceSupport and "This device can't record videos"
+				or answer == Enum.VideoCaptureStartedResult.NoSpaceOnDevice and "No space left for videos"
+				or "Videos do not work in this game")
+			return
+		end
+		film.From = os.clock()
+		if film.Stopped then
+			film.Stopped = nil
+			Gallery.StopFilm()
+		end
+	end)
+end
+function Gallery.StopFilm()
+	local film = Gallery.Film
+	if not film or film.Stopped then
+		return
+	end
+	film.Stopped = true
+	if film.From then -- otherwise it stops as soon as it has started
+		pcall(function() CaptureService:StopVideoCapture() end)
+		task.delay(5, film.Finish, "Roblox did not give a video")
+	end
+end
+
 -- Asks Roblox something in a thread of its own. Some executors block these functions, and then the thread that calls one never goes on.
 -- Returns whether it worked, and the answer.
 function Gallery.Ask(seconds, work)
@@ -7773,12 +7878,12 @@ function Gallery.Ask(seconds, work)
 	return ok, answer
 end
 
-function Gallery.NewFile()
-	local name = "ColorOS17/DCIM/Photos/IMG_" .. os.date("%Y%m%d_%H%M%S")
-	local path, number = name .. ".png", 1
+function Gallery.NewFile(video)
+	local name, ending = "ColorOS17/DCIM/Photos/" .. (video and "VID_" or "IMG_") .. os.date("%Y%m%d_%H%M%S"), video and ".mp4" or ".png"
+	local path, number = name .. ending, 1
 	while isfile(path) do
 		number = number + 1
-		path = name .. "_" .. number .. ".png"
+		path = name .. "_" .. number .. ending
 	end
 	return path
 end
@@ -7786,6 +7891,9 @@ end
 -- Tries to read the photo's pixels and write them to a file. Returns true when that worked.
 -- Roblox only lets scripts read a photo that is saved in its Captures, and only in games that allow it.
 function Gallery.WriteFile(photo, savedId)
+	if photo.Video then
+		return false
+	end
 	local tries = {}
 	local function Add(id)
 		if type(id) == "string" and id ~= "" then
@@ -7901,7 +8009,7 @@ function Gallery.Save(photo)
 		end
 		local shared, asked = false, true
 		if not written and Running then
-			Toast("This game keeps its photos. Save the picture from the share list")
+			Toast(photo.Video and "On a PC the web helper saves videos. Here you can use the share list" or "This game keeps its photos. Save the picture from the share list")
 			shared, asked = Share(photo)
 			photo.Shared = photo.Shared or shared
 		end
@@ -7912,7 +8020,8 @@ function Gallery.Save(photo)
 		if written then
 			Toast("Saved in ColorOS17/DCIM/Photos")
 		elseif not asked then
-			Toast(photo.Saved and "Saved in Roblox Captures only. This game does not let the phone save files" or "Roblox does not let the phone save photos. On a PC, start the web helper")
+			Toast(photo.Saved and "Saved in Roblox Captures only. This game does not let the phone save files" 
+				or "Roblox does not let the phone save " .. (photo.Video and "videos" or "photos") .. ". On a PC, start the web helper")
 		end
 		Gallery.Mark()
 	end)
@@ -7958,8 +8067,17 @@ function Gallery.LoadSaved()
 end
 
 function Gallery.Delete(photo)
+	photo.Gone = true
 	if photo.File then
 		pcall(delfile, photo.File)
+	end
+	if photo.Poster then
+		pcall(delfile, photo.Poster)
+	end
+	if photo.Video and photo.File then
+		local lengths = State:Get("Session.VideoLengths")
+		lengths[photo.File] = nil
+		State:Set("Session.VideoLengths", lengths)
 	end
 	local index = table.find(Gallery.List, photo)
 	if index then
@@ -8316,7 +8434,7 @@ Lens.Curtain = New("Frame", Chassis2D.ScreenGui, {
 })
 
 Views["Camera"] = function()
-	local BLACK, DARK, YELLOW = RGB(0, 0, 0), RGB(28, 28, 32), RGB(255, 137, 51)
+	local BLACK, DARK, YELLOW, RED = RGB(0, 0, 0), RGB(28, 28, 32), RGB(255, 137, 51), RGB(240, 50, 50)
 	local TOP, TALL = Lens.Top, Lens.Tall -- the viewfinder, in pixels of the phone's screen. It is 3:4 like the photos.
 	SetAppTheme(true, BLACK)
 	Lens.Selfie, Lens.Zoom, Lens.Turn = false, 1, Vector2.new(0, 0)
@@ -8395,7 +8513,7 @@ Views["Camera"] = function()
 	-- A short blur while the camera starts or changes, like the real one
 	local HazeSpring, behindPanel = nil, 0
 	local function ShowHaze()
-		local size = math.max(HazeSpring.Value, behindPanel)
+		local size = math.max(HazeSpring.Value, Gallery.Film and 0 or behindPanel) -- the blur behind a panel would be in the video
 		if live and size > 0.2 then
 			haze = haze or New("BlurEffect", workspace.CurrentCamera, {})
 			haze.Size = size
@@ -8774,8 +8892,9 @@ Views["Camera"] = function()
 	-------------------------------------------------------------------
 	-- Modes: a row that slides, with the chosen one in the middle
 	-------------------------------------------------------------------
-	local MODES, MODE_W = { "NIGHT", "PHOTO", "PORTRAIT" }, 82
-	local PLACES = { -77, 0, 88 } -- the names are not equally long
+	local MODES, MODE_W = { "NIGHT", "VIDEO", "PHOTO", "PORTRAIT" }, 82
+	local PLACES = { -132, -67, 0, 88 } -- the names are not equally long
+	local FIRST = 3 -- PHOTO
 	local function PlaceOf(at)
 		local low = math.clamp(math.floor(at), 1, #PLACES - 1)
 		return Lerp(PLACES[low], PLACES[low + 1], at - low)
@@ -8789,7 +8908,7 @@ Views["Camera"] = function()
 		BackgroundColor3 = DARK, ZIndex = 39,
 	}))
 	local modeButtons = {}
-	local ModeSpring = Spring.new(2, Motion.Tiles, function(at)
+	local ModeSpring = Spring.new(FIRST, Motion.Tiles, function(at)
 		for index, button in ipairs(modeButtons) do
 			local far = math.abs(index - at)
 			button.Position = UDim2.new(0.5, PLACES[index] - PlaceOf(at), 0.5, 0)
@@ -8797,9 +8916,11 @@ Views["Camera"] = function()
 		end
 	end)
 	ModeSpring.Precision = 0.002
+	local ShowShutter -- red for videos
 	local function SetMode(index, moved)
 		if mode ~= MODES[index] then
 			mode = MODES[index]
+			ShowShutter()
 			ShowEffects()
 			Haze()
 		end
@@ -8809,7 +8930,7 @@ Views["Camera"] = function()
 			ModeSpring:SetTarget(index)
 		end
 	end
-	local modeFrom, modeMoved, modePicked = 2, false, false
+	local modeFrom, modeMoved, modePicked = FIRST, false, false
 	local Sliding = {
 		Begin = function()
 			modeFrom, modeMoved, modePicked = Harden(ModeSpring:Catch(), 1, #MODES), false, false
@@ -8829,7 +8950,7 @@ Views["Camera"] = function()
 	Drag(Strip, Sliding)
 	for index, name in ipairs(MODES) do
 		local button = New("TextButton", Strip, {
-			Name = "Mode_" .. name, Size = UDim2.new(0, MODE_W - 6, 1, 0), AnchorPoint = Vector2.new(0.5, 0.5), BackgroundTransparency = 1,
+			Name = "Mode_" .. name, Size = UDim2.new(0, name == "PORTRAIT" and MODE_W - 6 or 62, 1, 0), AnchorPoint = Vector2.new(0.5, 0.5), BackgroundTransparency = 1,
 			Text = name, TextSize = 13, Weight = "Medium", AutoButtonColor = false, ZIndex = 40,
 		})
 		modeButtons[index] = button
@@ -8841,7 +8962,7 @@ Views["Camera"] = function()
 			end
 		end)
 	end
-	ModeSpring:SnapTo(2)
+	ModeSpring:SnapTo(FIRST)
 
 	-------------------------------------------------------------------
 	-- Last photo, shutter, other camera
@@ -8877,7 +8998,18 @@ Views["Camera"] = function()
 		Name = "Disc", Size = UDim2.new(0, 52, 0, 52), AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.new(0.5, 0, 0.5, 0),
 		BackgroundColor3 = WHITE, ZIndex = 40,
 	})
-	Round(ShutterDisc)
+	local discCorner = Round(ShutterDisc, 26)
+	local RedSpring = Spring.new(0, Motion.Record, function(red)
+		ShutterDisc.BackgroundColor3 = WHITE:Lerp(RED, math.clamp(red, 0, 1))
+	end)
+	local StopSpring = Spring.new(0, Motion.Record, function(stop) -- a dot, or a square while it records
+		local size = Lerp(52, 24, stop)
+		ShutterDisc.Size = UDim2.new(0, size, 0, size)
+		discCorner.CornerRadius = UDim.new(0, math.max(Lerp(26, 6, stop), 0))
+	end)
+	function ShowShutter()
+		RedSpring:SetTarget(mode == "VIDEO" and 1 or 0)
+	end
 	local Shutter = New("TextButton", ShutterRing, {
 		Name = "ShutterButton", Size = UDim2.new(1, 16, 1, 16), Position = UDim2.new(0, -8, 0, -8), BackgroundTransparency = 1, Text = "",
 		AutoButtonColor = false, ZIndex = 41,
@@ -8897,6 +9029,12 @@ Views["Camera"] = function()
 		Lens.Curtain.Visible = dark > 0.01
 	end)
 	local flashLight
+	local function Flash()
+		local root = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+		if flash and root then
+			flashLight = New("SpotLight", root, { Name = "CameraFlash", Range = 60, Brightness = 4, Color = RGB(255, 250, 240), Angle = 180 })
+		end
+	end
 	local shots = 0 -- counts photos, so that a late answer never ends the next one
 	local function EndShot()
 		shots = shots + 1
@@ -8905,17 +9043,56 @@ Views["Camera"] = function()
 		flashLight = nil
 		BlinkSpring:SetTarget(0)
 	end
+	local function PopThumb(photo)
+		if photo and Blink.Parent then
+			ThumbSpring:SnapTo(0.6)
+			ThumbSpring:SetTarget(1)
+		end
+	end
+
+	-- A video is what the viewfinder shows, zoom and all. The part to cut out is one place on your screen, so the phone stays there meanwhile.
+	-- No sound at the start: Roblox records what the game sounds like, and the phone is a part of that.
+	local RecordPill = New("Frame", Top, {
+		Name = "RecordPill", Size = UDim2.new(0, 76, 0, 28), AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.new(0.5, 0, 0.5, 0), BackgroundColor3 = RED,
+		Visible = false, ZIndex = 40,
+	})
+	Round(RecordPill)
+	local recordTime = Label(RecordPill, "00:00", 14, WHITE, "Medium", UDim2.new(1, 0, 1, 0), UDim2.new(0, 0, 0, 0))
+	recordTime.Name, recordTime.ZIndex = "RecordTime", 41
+	local function ShowRecording(on)
+		RecordPill.Visible, recordTime.Text = on, "00:00"
+		Strip.Visible, Thumb.Visible, TimerButton.Visible = not on, not on, not on
+		StopSpring:SetTarget(on and 1 or 0)
+		Chassis2D.Locked = on and function()
+			Toast("The phone stays in place while it records")
+		end or nil
+	end
+	local function Film()
+		ShowRecording(true)
+		Flash()
+		Gallery.Record(Viewfinder, function(film)
+			Chassis2D.Locked = nil
+			if Blink.Parent then
+				ShowRecording(false)
+				Drop(flashLight)
+				flashLight = nil
+				Beep(1.2)
+			end
+			PopThumb(film)
+		end)
+	end
+
 	local function Shoot()
-		if not ApplicationsManager.IsFull() or Gallery.Busy then
+		if not ApplicationsManager.IsFull() or Gallery.Busy or Gallery.Film then
+			return
+		elseif mode == "VIDEO" then
+			Film()
 			return
 		end
 		Beep(1.6)
 		HazeSpring:SnapTo(0)
 		BlinkSpring:SnapTo(1)
-		local root = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
-		if flash and root then
-			flashLight = New("SpotLight", root, { Name = "CameraFlash", Range = 60, Brightness = 4, Color = RGB(255, 250, 240), Angle = 180 })
-		end
+		Flash()
 		local cut = Motion.SharpPhotos and Lens.Sharpen(true) or nil
 		local mine = shots
 		task.delay(Motion.ShotLongest, function()
@@ -8927,10 +9104,7 @@ Views["Camera"] = function()
 			if shots == mine then
 				EndShot()
 			end
-			if photo and Blink.Parent then
-				ThumbSpring:SnapTo(0.6)
-				ThumbSpring:SetTarget(1)
-			end
+			PopThumb(photo)
 		end)
 	end
 	pcall(function() -- Roblox says when it has the picture, which is sooner than it hands it over
@@ -8938,7 +9112,9 @@ Views["Camera"] = function()
 	end)
 	local shootAt -- when the timer is running
 	OnClick(Shutter, function()
-		if shootAt then
+		if Gallery.Film then
+			Gallery.StopFilm()
+		elseif shootAt then
 			shootAt = nil
 			Countdown.Text = ""
 		elseif live and wait > 1 then
@@ -8970,6 +9146,17 @@ Views["Camera"] = function()
 			lensUntil = 0
 			DrawZoom()
 		end
+		local film = Gallery.Film
+		if film then
+			local sofar = film.From and math.floor(now - film.From) or 0
+			local text = string.format("%02d:%02d", sofar // 60, sofar % 60)
+			if recordTime.Text ~= text then
+				recordTime.Text = text
+			end
+			if not live then
+				Gallery.StopFilm()
+			end
+		end
 		if shootAt then
 			local left = shootAt - now
 			local text = live and left > 0 and tostring(math.ceil(left)) or ""
@@ -8988,6 +9175,7 @@ Views["Camera"] = function()
 		end
 	end)
 	Keep(function()
+		Gallery.StopFilm()
 		SetLive(false, false)
 		EndShot()
 		BlinkSpring:SnapTo(0)
@@ -8995,13 +9183,30 @@ Views["Camera"] = function()
 end
 
 -----------------------------------------------------------------------
--- 4. PHOTOS: grid, and a viewer that grows out of the photo you tap
+-- 4. PHOTOS AND VIDEOS: grid, and a viewer that grows out of the photo you tap. Videos is the same app with only the videos in it.
 -----------------------------------------------------------------------
-Views["Photos"] = function()
+function Gallery.Album(onlyFilms)
 	local PAPER = RGB(246, 247, 250)
 	SetAppTheme(false, PAPER)
 	local CONTENT_H = SCREEN_H - 86
 	local SIDE, CELL, GAP, PAGE = 16, 99, 4, SCREEN_W + 16
+	local list = Gallery.List
+	local function ReadList()
+		list = Gallery.List
+		if onlyFilms then
+			list = {}
+			for _, photo in ipairs(Gallery.List) do
+				if photo.Video then
+					table.insert(list, photo)
+				end
+			end
+		end
+	end
+	ReadList()
+	local function Time(seconds)
+		seconds = math.floor(seconds)
+		return string.format("%d:%02d", seconds // 60, seconds % 60)
+	end
 
 	local Grid = New("ScrollingFrame", ContentFrame, {
 		Name = "PhotoGrid", Size = UDim2.new(1, 0, 1, 0), BackgroundTransparency = 1, ScrollBarThickness = 2,
@@ -9022,7 +9227,24 @@ Views["Photos"] = function()
 	local SaveButton = TextBtn(Bar, "SaveButton", "Save photo", UDim2.new(0, 140, 0, 38), UDim2.new(0, 22, 0, 10), RGB(50, 50, 58))
 	local DeleteButton = TextBtn(Bar, "DeleteButton", "Delete", UDim2.new(0, 120, 0, 38), UDim2.new(1, -142, 0, 10), RGB(50, 50, 58))
 
-	local slides, cells, asked = {}, {}, false -- slides[index] = { Frame, Box, Fit, Width, Height }
+	-- For videos: a line with the time, which you can drag. Saved ones from before play on a page of the web helper instead, see Gallery.PlayFile.
+	local FilmLine = New("TextButton", Viewer, {
+		Name = "FilmLine", Size = UDim2.new(1, -44, 0, 32), Position = UDim2.new(0, 22, 1, -112), BackgroundTransparency = 1, Text = "",
+		AutoButtonColor = false, Visible = false, ZIndex = 55,
+	})
+	Round(New("Frame", FilmLine, {
+		Name = "Line", Size = UDim2.new(1, 0, 0, 3), Position = UDim2.new(0, 0, 1, -8), BackgroundColor3 = WHITE, BackgroundTransparency = 0.7, ZIndex = 55,
+	}))
+	local filmDone = New("Frame", FilmLine, { Name = "Done", Size = UDim2.new(0, 0, 0, 3), Position = UDim2.new(0, 0, 1, -8), BackgroundColor3 = WHITE, ZIndex = 56 })
+	Round(filmDone)
+	local filmTime = Label(FilmLine, "", 12, WHITE, "Medium", UDim2.new(0, 90, 0, 16), UDim2.new(0, 0, 0, 2), "Left")
+	filmTime.Name, filmTime.ZIndex = "FilmTime", 56
+	local FilmPage = New("Frame", Viewer, {
+		Name = "FilmPage", Size = UDim2.new(1, 0, 1, -76), BackgroundColor3 = RGB(0, 0, 0), Active = true, Visible = false, ClipsDescendants = true, ZIndex = 58,
+	})
+	local endFilmPage -- ends the page a saved video plays on
+
+	local slides, cells, asked = {}, {}, false -- slides[index] = { Frame, Box, Fit, Width, Height, Media, Mark }
 	local home = Vector2.new(SCREEN_W / 2, CONTENT_H / 2) -- middle of the small photo it grows out of
 	local OpenSpring, PullSpring, PageSpring
 	local LookSpring -- zoom of the open photo: X, Y = how far it was moved, Z = how wide the screen would be, SCREEN_W = not zoomed
@@ -9035,6 +9257,8 @@ Views["Photos"] = function()
 		SetAppTheme(dark > 0.5, PAPER:Lerp(RGB(0, 0, 0), dark)) -- the top of the app goes dark with it
 		local still = open > 0.95 and pull.Y < 10
 		Bar.Visible = still
+		local chosen = list[PageSpring.Target]
+		FilmLine.Visible = still and chosen ~= nil and chosen.Video == true and chosen.Content ~= nil
 		local middle = math.round(PageSpring.Value)
 		for index, slide in pairs(slides) do
 			local width, height, place = slide.Width, slide.Height, Vector2.new(SCREEN_W / 2, CONTENT_H / 2)
@@ -9047,6 +9271,9 @@ Views["Photos"] = function()
 			slide.Box.Size = UDim2.new(0, width, 0, height)
 			slide.Box.Position = UDim2.new(0, place.X, 0, place.Y)
 			slide.Fit(width, height)
+			if slide.Mark then
+				slide.Mark.Visible = still and not slide.Plays
+			end
 		end
 		for index, cell in pairs(cells) do -- the small photo is away while the big one is out
 			local there = not (Viewer.Visible and index == middle)
@@ -9086,9 +9313,9 @@ Views["Photos"] = function()
 	LookSpring = Spring.new(Vector3.new(0, 0, SCREEN_W), Motion.PhotoZoom, PlacePhoto)
 	-- which photo is in the middle. Only that one and its neighbours exist.
 	PageSpring = Spring.new(1, Motion.Pages, function(page)
-		local middle = math.clamp(math.round(page), 1, math.max(#Gallery.List, 1))
+		local middle = math.clamp(math.round(page), 1, math.max(#list, 1))
 		for index = middle - 1, middle + 1 do
-			local photo = Gallery.List[index]
+			local photo = list[index]
 			if photo and not slides[index] then
 				local shape = Gallery.Shape(photo)
 				local width = math.min(SCREEN_W, CONTENT_H * shape)
@@ -9098,8 +9325,22 @@ Views["Photos"] = function()
 				local box = New("Frame", frame, {
 					Name = "PhotoBox", AnchorPoint = Vector2.new(0.5, 0.5), BackgroundTransparency = 1, ClipsDescendants = true, ZIndex = 52,
 				})
+				local fit, media = Gallery.Draw(box, photo, width, width / shape)
+				local mark
+				if photo.Video then
+					mark = New("Frame", frame, {
+						Name = "FilmMark", Size = UDim2.new(0, 64, 0, 64), AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.new(0.5, 0, 0.5, 0),
+						BackgroundColor3 = RGB(0, 0, 0), BackgroundTransparency = 0.5, Visible = false, ZIndex = 56,
+					})
+					Round(mark)
+					New("ImageLabel", mark, {
+						Name = "Play", Size = UDim2.new(0, 30, 0, 30), AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.new(0.5, 2, 0.5, 0),
+						BackgroundTransparency = 1, Image = Glyph("play"), ZIndex = 57,
+					})
+				end
 				slides[index] = {
-					Frame = frame, Box = box, Width = width, Height = width / shape, Fit = Gallery.Draw(box, photo, width, width / shape),
+					Frame = frame, Box = box, Width = width, Height = width / shape, Fit = fit, Mark = mark,
+					Media = photo.Video and photo.Content and media or nil,
 				}
 			end
 		end
@@ -9134,22 +9375,112 @@ Views["Photos"] = function()
 		return (point - Viewer.AbsolutePosition - Viewer.AbsoluteSize / 2) / PhoneScale
 	end
 	OnWheel(Viewer, function()
-		return Viewer.Visible and OpenSpring.Target == 1 and #Gallery.List > 0
+		return Viewer.Visible and OpenSpring.Target == 1 and #list > 0
 	end, function(way, point)
 		local look = LookSpring.Target
 		LookSpring:SetTarget(Allowed(ZoomAt(look, FromMiddle(point), Allowed(look * Motion.WheelZoom ^ way).Z)))
 	end)
 
 	local function Current()
-		return Gallery.List[PageSpring.Target]
+		return list[PageSpring.Target]
 	end
+	local function Loud()
+		return State:Get("Audio.MediaVolume")
+	end
+	local function Rest(but) -- no video plays, except the one of the slide "but"
+		for _, slide in pairs(slides) do
+			if slide.Media and slide ~= but and slide.Media.Playing then
+				slide.Media:Pause()
+			end
+		end
+	end
+	local function EndFilmPage()
+		FilmPage.Visible = false
+		if endFilmPage then
+			endFilmPage()
+			endFilmPage = nil
+		end
+	end
+	local function PlayOrPause()
+		local photo, slide = Current(), slides[PageSpring.Target]
+		if not photo or not photo.Video or not slide then
+			return
+		elseif not slide.Media then
+			if not FilmPage.Visible then
+				endFilmPage = Gallery.PlayFile(photo, FilmPage, CONTENT_H - 76)
+				FilmPage.Visible = endFilmPage ~= nil
+			end
+		elseif slide.Media.Playing then
+			slide.Media:Pause()
+		else
+			if slide.Media.TimePosition >= (photo.Length or math.huge) - 0.1 then
+				slide.Media.TimePosition = 0
+			end
+			slide.Media.Volume = Loud()
+			slide.Media:Play()
+		end
+	end
+	State:Bind("Audio.MediaVolume", function()
+		for _, slide in pairs(slides) do
+			if slide.Media then
+				slide.Media.Volume = Loud()
+			end
+		end
+	end)
+	local filmHeld, filmWent = false, false -- a finger is on the line; it played before that
+	local function SeekTo(point)
+		local slide, photo = slides[PageSpring.Target], Current()
+		if slide and slide.Media and photo.Length then
+			slide.Media.TimePosition = math.clamp((point.X - FilmLine.AbsolutePosition.X) / FilmLine.AbsoluteSize.X, 0, 1) * photo.Length
+		end
+	end
+	Drag(FilmLine, {
+		Begin = function(point)
+			local slide = slides[PageSpring.Target]
+			filmHeld, filmWent = true, slide ~= nil and slide.Media ~= nil and slide.Media.Playing
+			Rest()
+			SeekTo(point)
+		end,
+		Move = function(_, point) SeekTo(point) end,
+		End = function()
+			filmHeld = false
+			if filmWent then
+				PlayOrPause()
+			end
+		end,
+	})
+	EveryFrame(function()
+		if not Viewer.Visible then
+			return
+		end
+		local slide, photo = slides[PageSpring.Target], Current()
+		Rest(ApplicationsManager.IsFull() and OpenSpring.Target == 1 and slide or nil)
+		for _, one in pairs(slides) do
+			if one.Media then
+				local plays = one.Media.Playing or filmHeld and one == slide
+				if one.Plays ~= plays then
+					one.Plays = plays
+					PlacePhoto()
+				end
+			end
+		end
+		if FilmLine.Visible and slide and slide.Media and photo then
+			local at, length = slide.Media.TimePosition, photo.Length or 0
+			filmDone.Size = UDim2.new(math.clamp(length > 0 and at / length or 0, 0, 1), 0, 0, 3)
+			local text = Time(at) .. " / " .. Time(length)
+			if filmTime.Text ~= text then
+				filmTime.Text = text
+			end
+		end
+	end)
+	Keep(EndFilmPage)
 	local function ShowBar()
 		asked = false
 		DeleteButton.Text = "Delete"
 		DeleteButton.BackgroundColor3 = RGB(50, 50, 58)
 		local photo = Current()
 		SaveButton.Visible = photo ~= nil and photo.Capture ~= nil
-		SaveButton.Text = not photo and "" or photo.Saving and "Saving..." or photo.File and "Saved" or photo.Shared and "Save again" or "Save photo"
+		SaveButton.Text = not photo and "" or photo.Saving and "Saving..." or photo.File and "Saved" or photo.Shared and "Save again" or photo.Video and "Save video" or "Save photo"
 	end
 	local function OpenPhoto(index)
 		home = CellMiddle(index)
@@ -9169,7 +9500,10 @@ Views["Photos"] = function()
 		PullSpring:Release(Vector2.new(0, 0), moved)
 	end
 	AppBack = function()
-		if OpenSpring.Target == 1 then
+		if FilmPage.Visible then
+			EndFilmPage()
+			return true
+		elseif OpenSpring.Target == 1 then
 			PullSpring:Catch()
 			ClosePhoto(false)
 			return true
@@ -9179,6 +9513,7 @@ Views["Photos"] = function()
 
 	-- Sideways = next photo, down = back to the grid. Zoomed in, the finger moves the photo. Two fingers or two taps zoom.
 	local axis, pageFrom, pullFrom, slack = nil, 1, Vector2.new(0, 0), 0
+	local caught, pinched = false, false -- the touch stopped something that moved, or had two fingers: not a tap on the video
 	local raw, last, tapAt, touched = nil, nil, -1, Vector2.new(0, 0) -- raw: the look without soft edges
 	local function HoldLook(look)
 		raw = look
@@ -9195,12 +9530,13 @@ Views["Photos"] = function()
 	end
 	Drag(Viewer, { -- does nothing while it fades out after the last photo was deleted
 		Begin = function(point)
-			if #Gallery.List == 0 then
+			if #list == 0 then
 				return
 			end
 			touched, last, slack = point, Vector2.new(0, 0), 0
 			axis = PageSpring.IsActive and "x" or (PullSpring.IsActive or OpenSpring.IsActive) and "y" or nil
-			pageFrom = Harden(PageSpring:Catch(), 1, #Gallery.List)
+			caught, pinched = axis ~= nil, false
+			pageFrom = Harden(PageSpring:Catch(), 1, #list)
 			pullFrom = PullSpring:Catch()
 			OpenSpring:Catch()
 			if not axis and LookSpring.Value.Z > SCREEN_W * 1.01 then
@@ -9208,7 +9544,7 @@ Views["Photos"] = function()
 			end
 		end,
 		Move = function(delta)
-			if #Gallery.List == 0 then
+			if #list == 0 then
 				return
 			end
 			if not axis and math.max(math.abs(delta.X), math.abs(delta.Y)) > Motion.PageSlop then
@@ -9216,7 +9552,7 @@ Views["Photos"] = function()
 				slack = axis == "x" and delta.X or 0
 			end
 			if axis == "x" then
-				PageSpring:Hold(Soften(pageFrom - (delta.X - slack) / PAGE, 1, #Gallery.List))
+				PageSpring:Hold(Soften(pageFrom - (delta.X - slack) / PAGE, 1, #list))
 			elseif axis == "y" then
 				PullSpring:Hold(pullFrom + delta)
 			elseif axis == "look" then
@@ -9225,11 +9561,12 @@ Views["Photos"] = function()
 			last = delta
 		end,
 		Pinch = function(step, ratio, middle)
-			if #Gallery.List == 0 then
+			if #list == 0 then
 				return
 			end
+			pinched = true
 			if axis ~= "look" then -- whatever the first finger had begun goes back by itself
-				PageSpring:SetTarget(math.clamp(math.round(PageSpring.Value), 1, #Gallery.List))
+				PageSpring:SetTarget(math.clamp(math.round(PageSpring.Value), 1, #list))
 				PullSpring:SetTarget(Vector2.new(0, 0))
 				OpenSpring:SetTarget(1)
 				CatchLook()
@@ -9238,11 +9575,14 @@ Views["Photos"] = function()
 			HoldLook(look)
 		end,
 		End = function(moved)
-			if #Gallery.List == 0 then
+			if #list == 0 then
 				return
 			end
 			local twice = not moved and OpenSpring.Target == 1 and os.clock() - tapAt < Motion.DoubleTap
 			tapAt = not moved and not twice and os.clock() or -1
+			if not moved and not caught and not pinched and OpenSpring.Target == 1 then
+				PlayOrPause() -- the second tap of two takes the first one back, and zooms
+			end
 			if axis == "look" and not twice then
 				LookSpring:Release(Allowed(LookSpring:Aim(moved) * Vector3.new(1, 1, 0) + Vector3.new(0, 0, LookSpring.Value.Z)), moved)
 				if OpenSpring.Target == 1 and not OpenSpring.IsActive then
@@ -9257,7 +9597,7 @@ Views["Photos"] = function()
 			end
 			local before = PageSpring.Target
 			local page = math.clamp(math.round(PageSpring:Aim(moved)), math.floor(pageFrom + 0.5) - 1, math.floor(pageFrom + 0.5) + 1)
-			PageSpring:Release(math.clamp(page, 1, math.max(#Gallery.List, 1)), moved)
+			PageSpring:Release(math.clamp(page, 1, math.max(#list, 1)), moved)
 			if axis == "y" and PullSpring:Aim(moved).Y > 90 then
 				ClosePhoto(moved)
 			else
@@ -9293,16 +9633,41 @@ Views["Photos"] = function()
 	local function ShowGrid()
 		Grid:ClearAllChildren()
 		cells = {}
-		local count = #Gallery.List
-		Label(Grid, count == 0 and "No photos yet" or count == 1 and "1 photo" or count .. " photos", 15, INK, "Bold",
+		local count = #list
+		local films = 0
+		for _, photo in ipairs(list) do
+			films = films + (photo.Video and 1 or 0)
+		end
+		local parts = {}
+		for _, kind in ipairs({ { count - films, "photo" }, { films, "video" } }) do
+			if kind[1] > 0 then
+				table.insert(parts, kind[1] .. " " .. kind[2] .. (kind[1] > 1 and "s" or ""))
+			end
+		end
+		Label(Grid, count > 0 and table.concat(parts, ", ") or onlyFilms and "No videos yet" or "No photos yet", 15, INK, "Bold",
 			UDim2.new(1, -32, 0, 24), UDim2.new(0, 16, 0, 6), "Left")
-		for index, photo in ipairs(Gallery.List) do
+		for index, photo in ipairs(list) do
 			local cell = New("TextButton", Grid, {
 				Name = "Photo_" .. index, Size = UDim2.new(0, CELL, 0, CELL), Text = "", AutoButtonColor = false, ClipsDescendants = true,
 				Position = UDim2.new(0, SIDE + (index - 1) % 3 * (CELL + GAP), 0, 38 + (index - 1) // 3 * (CELL + GAP)),
 				BackgroundColor3 = RGB(225, 226, 232), ZIndex = 38,
 			})
 			Gallery.Draw(cell, photo, CELL, CELL)
+			if photo.Video then
+				cell.BackgroundColor3 = RGB(40, 40, 46)
+				local pill = New("Frame", cell, {
+					Name = "FilmPill", Size = UDim2.new(0, photo.Length and 48 or 22, 0, 18), AnchorPoint = Vector2.new(1, 1), Position = UDim2.new(1, -5, 1, -5),
+					BackgroundColor3 = RGB(0, 0, 0), BackgroundTransparency = 0.45, ZIndex = 42,
+				})
+				Round(pill)
+				New("ImageLabel", pill, {
+					Name = "Play", Size = UDim2.new(0, 9, 0, 9), Position = UDim2.new(0, 7, 0.5, -4), BackgroundTransparency = 1, Image = Glyph("play"), ZIndex = 43,
+				})
+				if photo.Length then
+					local length = Label(pill, Time(photo.Length), 11, WHITE, "Medium", UDim2.new(0, 26, 1, 0), UDim2.new(0, 18, 0, 0))
+					length.Name, length.ZIndex = "Length", 43
+				end
+			end
 			cells[index] = cell
 			OnClick(cell, function() OpenPhoto(index) end)
 		end
@@ -9313,6 +9678,10 @@ Views["Photos"] = function()
 			end)
 			bottom = bottom + 52
 		end
+		if onlyFilms then
+			Grid.CanvasSize = UDim2.new(0, 0, 0, bottom + 14)
+			return
+		end
 		OnClick(TextBtn(Grid, "LoadSavedButton", "Show photos saved in Roblox", UDim2.new(0, 230, 0, 40),
 			UDim2.new(0.5, -115, 0, bottom), RGB(230, 232, 238), INK), Gallery.LoadSaved)
 		local note = Label(Grid, "Save puts a photo in ColorOS17/DCIM/Photos. If the game does not allow that, it goes through the share list of your phone.", 11, GREY,
@@ -9321,14 +9690,16 @@ Views["Photos"] = function()
 		Grid.CanvasSize = UDim2.new(0, 0, 0, bottom + 110)
 	end
 	AddJob(Gallery.Views, function()
+		ReadList()
+		EndFilmPage()
 		ShowGrid()
 		if OpenSpring.Target == 1 then
 			DropSlides()
 			LookSpring:SnapTo(Vector3.new(0, 0, SCREEN_W))
-			if #Gallery.List == 0 then
+			if #list == 0 then
 				OpenSpring:SetTarget(0)
 			else
-				PageSpring:SnapTo(math.min(PageSpring.Target, #Gallery.List))
+				PageSpring:SnapTo(math.min(PageSpring.Target, #list))
 				ShowBar()
 			end
 		end
@@ -9341,13 +9712,14 @@ Views["Photos"] = function()
 		table.clear(cells)
 	end)
 	ShowGrid()
-	local wanted = table.find(Gallery.List, Gallery.Wanted) -- My Files asked for this one
+	local wanted = table.find(list, Gallery.Wanted) -- My Files asked for this one
 	Gallery.Wanted = nil
 	if wanted then
 		OpenPhoto(wanted)
 		OpenSpring:SnapTo(1)
 	end
 end
+Views["Photos"] = function() Gallery.Album(false) end
 
 -----------------------------------------------------------------------
 -- 5. SETTINGS (the pages, rows, sizes and pictures of the ColorOS 17 settings app)
@@ -12137,7 +12509,7 @@ local function GenericView(name, desc)
 end
 
 Views["Documents"] = function() GenericView("Documents", "ColorOS Document Hub • PDF, Word, Excel, and Presentation reader.") end
-Views["Videos"] = function() GenericView("Videos", "ColorOS Ultra-HD Media Player • Dolby Atmos and Pro-XDR Support.") end
+Views["Videos"] = function() Gallery.Album(true) end
 Views["Game Assistant"] = function()
 	SetAppTheme(true, RGB(14, 18, 24))
 
@@ -12522,7 +12894,7 @@ Views["My Files"] = function()
 		for _, photo in ipairs(Gallery.List) do
 			if photo.File == entry.Path then
 				Gallery.Wanted = photo
-				ApplicationsManager.OpenApp("Photos")
+				ApplicationsManager.OpenApp(photo.Video and "Videos" or "Photos")
 				return
 			end
 		end
@@ -15905,7 +16277,8 @@ local Helper = {
 	Address = "ws://localhost:17317/", Version = 1,
 	Pages = {}, -- number -> page, see MakeRealPage
 	Number = 0, Next = 0,
-	Shot = 0, Shots = {}, -- number -> the photo as a file, false if there is none, see Gallery.FromPC
+	Shot = 0, Shots = {}, -- number -> the photo or video as a file, false if there is none, see Gallery.FromPC
+	Parts = {}, -- number -> the pieces of a video that have come so far
 	Ready = false, -- it answers, and the executor can show its pictures
 }
 Browser.Helper = Helper
@@ -15915,7 +16288,7 @@ function Browser.IsReal(tab) -- is this tab shown by the helper?
 	return Helper.Ready and State:Get("Chrome.Real") and not tab.Reading and not tab.Plain
 end
 function Helper.IsWanted() -- is an app open that shows websites or saves photos?
-	return table.find({ "Chrome", "TikTok", "Roblox", "Camera", "Photos" }, ApplicationsManager.Current) ~= nil
+	return table.find({ "Chrome", "TikTok", "Roblox", "Camera", "Photos", "Videos" }, ApplicationsManager.Current) ~= nil
 end
 function Helper.Send(message)
 	if Helper.Socket then
@@ -15939,6 +16312,16 @@ function Helper.Hear(text)
 	elseif string.byte(text, 1) == 70 and string.byte(text, 2) == 0 then -- "F": a photo as a PNG file
 		Helper.Shots[string.unpack("<I2", text, 3)] = string.sub(text, 5)
 		return
+	elseif string.byte(text, 1) == 86 and string.byte(text, 2) == 0 then -- "V": a piece of a video, in order
+		local id, at, all = string.unpack("<I2I4I4", text, 3)
+		local parts = Helper.Parts[id]
+		if parts then
+			table.insert(parts, string.sub(text, 13))
+			if at + #text - 12 >= all then
+				Helper.Shots[id] = table.concat(parts)
+			end
+		end
+		return
 	end
 	local message = HttpService:JSONDecode(text)
 	if message.t == "hello" and not Helper.Ready then
@@ -15946,6 +16329,7 @@ function Helper.Hear(text)
 		Helper.Ready = can and picture ~= nil and message.version == Helper.Version
 		Helper.Games = message.games == true -- an older helper can't run games
 		Helper.Photos = message.photos == true -- or save photos
+		Helper.Videos = message.videos == true -- or videos
 		Helper.SetVolume()
 		if Helper.Ready and ApplicationsManager.Current == "Chrome" and Browser.Page then
 			Toast("Web helper connected. Reload to see the real page")
@@ -15957,28 +16341,39 @@ function Helper.Hear(text)
 	end
 end
 
--- PHOTOS. Roblox doesn't let scripts read a photo, but it puts every one in a folder of its own on the PC. The helper finds it there by
+-- PHOTOS AND VIDEOS. Roblox doesn't let scripts read them, but it puts every one in a folder of its own on the PC. The helper finds it there by
 -- its time, cuts it to what the viewfinder showed and sends it. Returns true when it is a file in the photo folder.
 function Gallery.FromPC(photo)
 	local cut = photo.Cut
-	if not (Helper.Socket and Helper.Photos and cut and photo.At) then
+	if not (Helper.Socket and (photo.Video and Helper.Videos or not photo.Video and Helper.Photos) and cut and photo.At) then
 		return false
 	end
 	Helper.Shot = Helper.Shot % 60000 + 1
-	local id, socket, stop = Helper.Shot, Helper.Socket, os.clock() + Motion.PhotoWait
-	Helper.Shots[id] = nil
+	local id, socket, stop = Helper.Shot, Helper.Socket, os.clock() + (photo.Video and Motion.VideoWait or Motion.PhotoWait)
+	Helper.Shots[id], Helper.Parts[id] = nil, photo.Video and {} or nil
 	Helper.Send({
-		t = "photo", id = id, at = photo.At,
+		t = photo.Video and "video" or "photo", id = id, at = photo.At,
 		x = cut.X / cut.FullWidth, y = cut.Y / cut.FullHeight, w = cut.Width / cut.FullWidth, h = cut.Height / cut.FullHeight,
 	})
 	while Helper.Shots[id] == nil and Running and Helper.Socket == socket and os.clock() < stop do
 		task.wait()
 	end
 	local data = Helper.Shots[id]
-	Helper.Shots[id] = nil
-	return data and pcall(function()
-		local path = Gallery.NewFile()
-		writefile(path, data)
+	Helper.Shots[id], Helper.Parts[id] = nil, nil
+	return data and not photo.Gone and pcall(function()
+		local path = Gallery.NewFile(photo.Video)
+		if photo.Video then -- length of the small picture, the small picture, the video
+			local from = 5 + string.unpack("<I4", data)
+			writefile(path, string.sub(data, from))
+			local poster = Gallery.PosterOf(path)
+			pcall(writefile, poster, string.sub(data, 5, from - 1))
+			photo.Poster = poster
+			local lengths = State:Get("Session.VideoLengths")
+			lengths[path] = photo.Length
+			State:Set("Session.VideoLengths", lengths)
+		else
+			writefile(path, data)
+		end
 		photo.File = path
 	end) or false
 end
@@ -16208,7 +16603,7 @@ local function MakeRealPage(tab)
 		page.Id, page.Scale, page.Dark, page.Seen = Helper.Number, Sharpness(), IsDark(), true
 		Helper.Pages[page.Id] = page
 		Helper.Send({
-			t = "open", tab = page.Id, url = url, w = width, h = math.floor(page.View), scale = page.Scale, desktop = app ~= nil or tab.Desktop == true, secret = tab.Secret == true, dark = page.Dark, game = app and app.IsGame,
+			t = "open", tab = page.Id, url = url, film = app and app.IsFilm or nil, w = width, h = math.floor(page.View), scale = page.Scale, desktop = app ~= nil or tab.Desktop == true, secret = tab.Secret == true, dark = page.Dark, game = app and app.IsGame,
 		})
 	end
 
@@ -16219,7 +16614,7 @@ local function MakeRealPage(tab)
 			return
 		end
 		tab.Url, tab.Error, tab.Loading, tab.Progress = url, nil, true, 0.15
-		if Browser.IsPrivate(url) then
+		if not (app and app.IsFilm) and Browser.IsPrivate(url) then
 			tab.Loading, tab.Error = false, "This address belongs to your own network or computer."
 		elseif page.Id and stay then
 			Helper.Send({ t = "reload", tab = page.Id })
@@ -17640,6 +18035,42 @@ do
 			Start()
 			Refresh()
 		end)
+	end
+end
+
+-- SAVED VIDEOS --------------------------------------------------------
+-- Roblox can only play a video that it still holds itself, not a file. So the helper gets the file and plays it on a page.
+-- Returns a function that ends it, or nil when it can't be played.
+function Gallery.PlayFile(photo, parent, height)
+	if not (Helper.Ready and Helper.Videos) then
+		Toast("Roblox can't play video files. Start the web helper on your PC to see this one")
+		return nil
+	end
+	local ok, data = pcall(readfile, photo.File)
+	if not ok or not data then
+		Toast("The file is gone")
+		return nil
+	end
+	local encode, PIECE = base64_encode or crypt and crypt.base64encode, 1500000
+	if not encode then
+		Toast("This executor can't hand videos to the web helper")
+		return nil
+	end
+	for at = 0, #data - 1, PIECE do
+		Helper.Send({ t = "film", at = at, data = encode(string.sub(data, at + 1, at + PIECE)) })
+	end
+	local tab = {
+		App = { Name = ApplicationsManager.Current, IsFilm = true, Width = 360, View = math.floor(height * 360 / SCREEN_W), Shown = 360, IsFeed = function() return false end },
+		History = NewHistory(),
+	}
+	tab.Page = MakeRealPage(tab)
+	local holder = New("Frame", parent, { Name = "Holder", Size = UDim2.new(1, 0, 1, 0), BackgroundTransparency = 1, ZIndex = 59 })
+	New("UIScale", holder, { Scale = SCREEN_W / 360 })
+	tab.Page.Frame.Parent = holder
+	tab.Page.Load({ Url = "film" })
+	return function()
+		Browser.End(tab.Page)
+		holder:Destroy()
 	end
 end
 

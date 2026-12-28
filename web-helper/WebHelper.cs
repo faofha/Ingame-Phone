@@ -11,6 +11,7 @@
 // Games of Roblox itself only run in Google Chrome, so those pages get a hidden Chrome of their own, see "game" below. Nothing of this
 // program runs inside them. You sign in with RobloxSignIn.cmd; what Chrome keeps is in "profile-chrome". NEVER give that folder to anyone.
 // Start it with StartWebHelper.cmd. Closing the window ends Edge too.
+// It also cuts the photos and videos of the phone's camera out of the ones that Roblox makes of the whole screen, see Hand.
 
 using System;
 using System.Collections;
@@ -48,6 +49,7 @@ static class Program
         door.Prefixes.Add("http://localhost:" + Port + "/");
         try { door.Start(); }
         catch (HttpListenerException) { throw new Exception("The helper is running already (port " + Port + " is taken)."); }
+        Film.Clear();
         Edge edge = new Edge(folder);
         await edge.Start();
         Console.WriteLine("Ready. Open Chrome on the phone in Roblox. Keep this window open, close it to stop.");
@@ -414,8 +416,9 @@ class Phone
         int id = (int)Json.Number(message, "tab", -1);
         Page page;
         pages.TryGetValue(id, out page);
-        if (what == "hello") await Line.Send(new Map { { "t", "hello" }, { "version", Program.Version }, { "games", true }, { "photos", true } });
-        else if (what == "photo") { Task ignore = Task.Run(delegate { return Photo(message); }); }
+        if (what == "hello") await Line.Send(new Map { { "t", "hello" }, { "version", Program.Version }, { "games", true }, { "photos", true }, { "videos", true } });
+        else if (what == "photo" || what == "video") { Task ignore = Task.Run(delegate { return Hand(message, what == "video"); }); }
+        else if (what == "film") Film.Take(message);
         else if (what == "clear")
         {
             foreach (Page one in new List<Page>(pages.Values)) one.End();
@@ -452,19 +455,34 @@ class Phone
         else if (page != null) page.Do(what, message);
     }
 
-    // PHOTOS. Roblox puts every picture it takes in a folder on this PC, but doesn't let scripts read it. The phone says when it took one,
-    // and gets the part that its viewfinder showed. Only pictures of the last hour, and only from this folder.
+    // PHOTOS AND VIDEOS. Roblox puts every one it takes in a folder on this PC, but doesn't let scripts read it. The phone says when it took one,
+    // and gets the part that its viewfinder showed. Only those of the last hour, and only from this folder.
     static readonly string Shots = Path.Combine(Environment.GetEnvironmentVariable("LocalAppData") ?? "", @"Roblox\tmp-capture-storage");
-    async Task Photo(Map message)
+    const int Piece = 1 << 20;
+    async Task Hand(Map message, bool film)
     {
         int id = (int)Json.Number(message, "id", 0) & 0xFFFF;
         try
         {
-            byte[] png = await Cut(message);
-            byte[] all = new byte[png.Length + 4]; // "F", 0, number, the file
-            all[0] = 70; all[2] = (byte)id; all[3] = (byte)(id >> 8);
-            Buffer.BlockCopy(png, 0, all, 4, png.Length);
-            await Line.Send(all, all.Length, WebSocketMessageType.Binary);
+            byte[] file = film ? await Find(message, true, delegate(FileStream stream) { return Film.Cut(message, stream); }) : await Find(message, false, delegate(FileStream stream) { return Cut(message, stream); });
+            if (!film)
+            {
+                byte[] all = new byte[file.Length + 4]; // "F", 0, number, the file
+                all[0] = 70; all[2] = (byte)id; all[3] = (byte)(id >> 8);
+                Buffer.BlockCopy(file, 0, all, 4, file.Length);
+                await Line.Send(all, all.Length, WebSocketMessageType.Binary);
+                return;
+            }
+            for (int at = 0; at < file.Length; at += Piece) // "V", 0, number, where this piece belongs, length of all, the piece
+            {
+                int length = Math.Min(Piece, file.Length - at);
+                byte[] part = new byte[length + 12];
+                part[0] = 86; part[2] = (byte)id; part[3] = (byte)(id >> 8);
+                BitConverter.GetBytes(at).CopyTo(part, 4);
+                BitConverter.GetBytes(file.Length).CopyTo(part, 8);
+                Buffer.BlockCopy(file, at, part, 12, length);
+                await Line.Send(part, part.Length, WebSocketMessageType.Binary);
+            }
         }
         catch (Exception e)
         {
@@ -472,39 +490,53 @@ class Phone
             Task ignore = Line.Send(new Map { { "t", "photo" }, { "id", id }, { "error", Log.Reason(e) } });
         }
     }
-    static async Task<byte[]> Cut(Map message)
+    // The first photo or video that Roblox began at that time, as soon as it is written
+    static async Task<byte[]> Find(Map message, bool film, Func<FileStream, byte[]> work)
     {
         double at = Json.Number(message, "at", 0), now = (DateTime.UtcNow - new DateTime(1970, 1, 1)).TotalMilliseconds;
-        if (!(at > now - 3600000 && at < now + 5000)) throw new Exception("The photo is too old to save.");
+        if (!(at > now - 3600000 && at < now + 5000)) throw new Exception(film ? "The video is too old to save." : "The photo is too old to save.");
         DateTime from = new DateTime(1970, 1, 1).AddMilliseconds(at - 100), to = from.AddSeconds(10);
         for (int wait = 0; wait < 50; wait++, await Task.Delay(100)) // Roblox may still be writing it
         {
-            FileInfo best = null;
+            List<FileInfo> files = new List<FileInfo>();
             if (Directory.Exists(Shots))
                 foreach (FileInfo file in new DirectoryInfo(Shots).GetFiles("wob-*"))
-                    if (file.CreationTimeUtc >= from && file.CreationTimeUtc <= to && (best == null || file.CreationTimeUtc < best.CreationTimeUtc)) best = file;
-            if (best == null) continue;
-            try
+                    if (file.CreationTimeUtc >= from && file.CreationTimeUtc <= to) files.Add(file);
+            files.Sort(delegate(FileInfo a, FileInfo b) { return a.CreationTimeUtc.CompareTo(b.CreationTimeUtc); });
+            foreach (FileInfo file in files)
             {
-                using (FileStream stream = new FileStream(best.FullName, FileMode.Open, FileAccess.Read, FileShare.Read))
-                using (Bitmap whole = new Bitmap(stream))
+                try
                 {
-                    int x = Part(message, "x", 0, whole.Width - 1, whole.Width), y = Part(message, "y", 0, whole.Height - 1, whole.Height);
-                    int w = Part(message, "w", 1, whole.Width - x, whole.Width), h = Part(message, "h", 1, whole.Height - y, whole.Height);
-                    using (Bitmap cut = whole.Clone(new Rectangle(x, y, w, h), PixelFormat.Format24bppRgb))
-                    using (MemoryStream png = new MemoryStream())
+                    using (FileStream stream = new FileStream(file.FullName, FileMode.Open, FileAccess.Read, FileShare.Read))
                     {
-                        cut.Save(png, ImageFormat.Png);
-                        return png.ToArray();
+                        byte[] start = new byte[8];
+                        if (stream.Read(start, 0, 8) < 8) break;
+                        if ((Encoding.ASCII.GetString(start, 4, 4) == "ftyp") != film) continue; // a photo during a video, or the other way round
+                        stream.Position = 0;
+                        return work(stream);
                     }
                 }
+                catch (IOException) { if (!film) break; } // not finished yet. While Roblox writes one it can't be opened, so nobody knows what it is
+                catch (ArgumentException) { break; }
             }
-            catch (IOException) { }
-            catch (ArgumentException) { } // not finished yet
         }
-        throw new Exception("Roblox's picture was not found on this PC.");
+        throw new Exception(film ? "Roblox's video was not found on this PC." : "Roblox's picture was not found on this PC.");
     }
-    static int Part(Map message, string name, int least, int most, int all)
+    static byte[] Cut(Map message, FileStream stream)
+    {
+        using (Bitmap whole = new Bitmap(stream))
+        {
+            int x = Part(message, "x", 0, whole.Width - 1, whole.Width), y = Part(message, "y", 0, whole.Height - 1, whole.Height);
+            int w = Part(message, "w", 1, whole.Width - x, whole.Width), h = Part(message, "h", 1, whole.Height - y, whole.Height);
+            using (Bitmap cut = whole.Clone(new Rectangle(x, y, w, h), PixelFormat.Format24bppRgb))
+            using (MemoryStream png = new MemoryStream())
+            {
+                cut.Save(png, ImageFormat.Png);
+                return png.ToArray();
+            }
+        }
+    }
+    public static int Part(Map message, string name, int least, int most, int all)
     {
         return (int)Math.Max(least, Math.Min(most, Math.Round(Json.Number(message, name, 0) * all)));
     }
@@ -520,7 +552,91 @@ class Phone
     {
         foreach (Page page in pages.Values) page.End();
         pages.Clear();
+        Film.Clear();
         Task ignore = ForgetSecret();
+    }
+}
+
+// VIDEOS --------------------------------------------------------------
+// Windows itself cuts them: https://learn.microsoft.com/uwp/api/windows.media.transcoding.mediatranscoder
+static class Film
+{
+    static readonly string Room = Path.Combine(Path.GetTempPath(), "ColorOS17Videos"); // nothing stays here
+    static int number;
+    public static string Last; // the video that the phone sent to play
+    static string NewFile()
+    {
+        Directory.CreateDirectory(Room);
+        return Path.Combine(Room, Process.GetCurrentProcess().Id + "_" + Interlocked.Increment(ref number) + ".mp4");
+    }
+    static void Drop(string file) { try { if (file != null) File.Delete(file); } catch (IOException) { } catch (UnauthorizedAccessException) { } }
+    public static void Clear() { try { foreach (string file in Directory.GetFiles(Room)) Drop(file); } catch (IOException) { } }
+
+    static T Wait<T>(Windows.Foundation.IAsyncOperation<T> work)
+    {
+        while (work.Status == Windows.Foundation.AsyncStatus.Started) Thread.Sleep(5);
+        return work.GetResults();
+    }
+    // The part of the video that the viewfinder showed: length of a small picture of it, that picture, the video
+    public static byte[] Cut(Map message, FileStream stream)
+    {
+        string whole = NewFile(), part = NewFile();
+        try
+        {
+            using (FileStream copy = File.Create(whole)) stream.CopyTo(copy); // Roblox may throw its own away meanwhile
+            File.Create(part).Close();
+            Windows.Storage.StorageFile from = Wait(Windows.Storage.StorageFile.GetFileFromPathAsync(whole)), to = Wait(Windows.Storage.StorageFile.GetFileFromPathAsync(part));
+            Windows.Media.MediaProperties.MediaEncodingProfile look = Wait(Windows.Media.MediaProperties.MediaEncodingProfile.CreateFromFileAsync(from));
+            int width = (int)look.Video.Width, height = (int)look.Video.Height;
+            int x = Phone.Part(message, "x", 0, width - 16, width), y = Phone.Part(message, "y", 0, height - 16, height);
+            int w = Phone.Part(message, "w", 16, width - x, width) & ~1, h = Phone.Part(message, "h", 16, height - y, height) & ~1; // the format wants even sides
+            look.Video.Width = (uint)w;
+            look.Video.Height = (uint)h;
+            look.Video.Bitrate = (uint)Math.Max(3000000, Math.Min(12000000, w * h * 12));
+            Windows.Media.Effects.VideoTransformEffectDefinition cut = new Windows.Media.Effects.VideoTransformEffectDefinition();
+            cut.CropRectangle = new Windows.Foundation.Rect(x, y, w, h);
+            cut.OutputSize = new Windows.Foundation.Size(w, h);
+            Windows.Media.Transcoding.MediaTranscoder maker = new Windows.Media.Transcoding.MediaTranscoder { HardwareAccelerationEnabled = true };
+            maker.AddVideoEffect(cut.ActivatableClassId, true, cut.Properties);
+            Windows.Media.Transcoding.PrepareTranscodeResult ready = Wait(maker.PrepareFileTranscodeAsync(from, to, look));
+            if (!ready.CanTranscode) throw new Exception("Windows can't cut this video: " + ready.FailureReason);
+            Windows.Foundation.IAsyncActionWithProgress<double> work = ready.TranscodeAsync();
+            while (work.Status == Windows.Foundation.AsyncStatus.Started) Thread.Sleep(5);
+            work.GetResults();
+            byte[] small = Picture(to, w, h), film = File.ReadAllBytes(part), all = new byte[4 + small.Length + film.Length];
+            BitConverter.GetBytes(small.Length).CopyTo(all, 0);
+            small.CopyTo(all, 4);
+            film.CopyTo(all, 4 + small.Length);
+            return all;
+        }
+        finally { Drop(whole); Drop(part); }
+    }
+    static byte[] Picture(Windows.Storage.StorageFile film, int w, int h) // the first picture, as a JPEG
+    {
+        Windows.Media.Editing.MediaComposition all = new Windows.Media.Editing.MediaComposition();
+        all.Clips.Add(Wait(Windows.Media.Editing.MediaClip.CreateFromFileAsync(film)));
+        using (Windows.Graphics.Imaging.ImageStream seen = Wait(all.GetThumbnailAsync(TimeSpan.Zero, w, h, Windows.Media.Editing.VideoFramePrecision.NearestFrame)))
+        using (Windows.Storage.Streams.DataReader read = new Windows.Storage.Streams.DataReader(seen))
+        {
+            Wait(read.LoadAsync((uint)seen.Size));
+            byte[] bytes = new byte[read.UnconsumedBufferLength];
+            read.ReadBytes(bytes);
+            using (Bitmap picture = new Bitmap(new MemoryStream(bytes)))
+            using (MemoryStream jpeg = new MemoryStream())
+            {
+                picture.Save(jpeg, ImageFormat.Jpeg);
+                return jpeg.ToArray();
+            }
+        }
+    }
+
+    // A saved video comes from the phone in pieces, to be played: Roblox can't play files. at = 0 begins a new one
+    public static void Take(Map message)
+    {
+        byte[] piece = Convert.FromBase64String(Json.Text(message, "data") ?? "");
+        if (Json.Number(message, "at", -1) == 0) { Clear(); Last = NewFile(); }
+        if (Last == null) return;
+        using (FileStream file = new FileStream(Last, FileMode.Append)) file.Write(piece, 0, piece.Length);
     }
 }
 
@@ -594,8 +710,9 @@ class Page
         dark = Json.Yes(how, "dark");
         Size(how);
         first = Json.Text(how, "url");
+        film = Json.Yes(how, "film") ? Film.Last : null;
     }
-    string first;
+    string first, film; // film: a video file to play instead of an address
 
     void Size(Map how)
     {
@@ -635,7 +752,8 @@ class Page
         Ask("Page.addScriptToEvaluateOnNewDocument", new Map { { "source", Watch }, { "worldName", "phone" } });
         Look();
         await Fit();
-        Go(first);
+        if (film != null) Ask("Page.navigate", new Map { { "url", new Uri(film).AbsoluteUri } });
+        else Go(first);
     }
 
     // A game: the page as it is, and the tab it opens for the game takes its place
